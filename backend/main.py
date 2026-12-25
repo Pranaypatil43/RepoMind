@@ -1,6 +1,4 @@
 import os
-import os
-import sys
 from urllib.parse import urlparse
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,28 +8,13 @@ import uvicorn
 
 load_dotenv()
 
-from modules.github.github_client import get_repository
-from modules.github.repo_fetcher import get_repository_files, get_file_content
-from modules.github.file_filter import filter_files
-from modules.processing.code_chunker import chunk_code
-from modules.rag.embeddings import model, create_embeddings
-from modules.rag.vector_store import create_vector_store
-from modules.rag.rag_chain import answer_question
-from modules.analytics.repo_stats import calculate_stats
-from modules.analytics.tech_detector import detect_technologies
-from modules.ai.repo_summarizer import summarize_repository
-from modules.ai.code_explainer import explain_code
-from modules.ai.repo_comparator import compare_repositories
-
 app = FastAPI(title="RepoMind API")
 
-# Allow localhost for dev + any Vercel deployment URL
+# CORS
 ALLOWED_ORIGINS = [
     "http://localhost:5173",
     "http://localhost:3000",
 ]
-
-# Add Vercel frontend URL from env if set
 FRONTEND_URL = os.getenv("FRONTEND_URL", "")
 if FRONTEND_URL:
     ALLOWED_ORIGINS.append(FRONTEND_URL)
@@ -45,7 +28,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Server-side session store: keyed by repo_url
+# Server-side session store
 _sessions: dict = {}
 
 
@@ -62,24 +45,37 @@ def parse_github_url(url: str):
 class AnalyzeRequest(BaseModel):
     repo_url: str
 
-
 class AskRequest(BaseModel):
     repo_url: str
     question: str
 
-
 class ExplainRequest(BaseModel):
     repo_url: str
     file_path: str
-
 
 class CompareRequest(BaseModel):
     repo_url1: str
     repo_url2: str
 
 
+@app.get("/")
+def health():
+    return {"status": "RepoMind API is running"}
+
+
 @app.post("/api/analyze")
 def analyze(req: AnalyzeRequest):
+    # All heavy imports are lazy — nothing loads until this endpoint is called
+    from modules.github.github_client import get_repository
+    from modules.github.repo_fetcher import get_repository_files, get_file_content
+    from modules.github.file_filter import filter_files
+    from modules.processing.code_chunker import chunk_code
+    from modules.rag.embeddings import model, create_embeddings
+    from modules.rag.vector_store import create_vector_store
+    from modules.analytics.repo_stats import calculate_stats
+    from modules.analytics.tech_detector import detect_technologies
+    from modules.ai.repo_summarizer import summarize_repository
+
     try:
         owner, repo_name = parse_github_url(req.repo_url)
     except ValueError as e:
@@ -101,7 +97,7 @@ def analyze(req: AnalyzeRequest):
                 continue
 
         if not chunks:
-            raise HTTPException(status_code=422, detail="No readable source files found in this repository.")
+            raise HTTPException(status_code=422, detail="No readable source files found.")
 
         texts = [item["content"] for item in chunks]
         embeddings = create_embeddings(texts)
@@ -140,23 +136,27 @@ def analyze(req: AnalyzeRequest):
 
 @app.post("/api/ask")
 def ask(req: AskRequest):
+    from modules.rag.embeddings import model
+    from modules.rag.rag_chain import answer_question
+
     session = _sessions.get(req.repo_url)
     if not session:
         raise HTTPException(status_code=404, detail="Repository not analyzed. Call /api/analyze first.")
     try:
-        answer_sections, sources = answer_question(
-            req.question,
-            model,
-            session["index"],
-            session["chunks"],
+        answer, sources = answer_question(
+            req.question, model,
+            session["index"], session["chunks"],
         )
-        return {"answer": answer_sections, "answer_sections": answer_sections, "sources": sources}
+        return {"answer": answer, "answer_sections": answer, "sources": sources}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/api/explain")
 def explain(req: ExplainRequest):
+    from modules.github.repo_fetcher import get_file_content
+    from modules.ai.code_explainer import explain_code
+
     session = _sessions.get(req.repo_url)
     if not session:
         raise HTTPException(status_code=404, detail="Repository not analyzed. Call /api/analyze first.")
@@ -173,43 +173,34 @@ def explain(req: ExplainRequest):
 
 @app.post("/api/compare")
 def compare(req: CompareRequest):
+    from modules.github.github_client import get_repository
+    from modules.ai.repo_comparator import compare_repositories
+
     try:
         owner1, name1 = parse_github_url(req.repo_url1)
         owner2, name2 = parse_github_url(req.repo_url2)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     try:
-        repo1_data = get_repository(owner1, name1)
-        repo2_data = get_repository(owner2, name2)
+        repo1 = get_repository(owner1, name1)
+        repo2 = get_repository(owner2, name2)
 
-        info1 = f"""
-Repository: {repo1_data.get('full_name')}
-Description: {repo1_data.get('description')}
-Primary Language: {repo1_data.get('language')}
-Stars: {repo1_data.get('stargazers_count')}
-Forks: {repo1_data.get('forks_count')}
-Open Issues: {repo1_data.get('open_issues_count')}
-Default Branch: {repo1_data.get('default_branch')}
-License: {repo1_data.get('license', {}).get('name', 'None') if repo1_data.get('license') else 'None'}
-Last Updated: {repo1_data.get('updated_at', '')[:10]}
-Topics: {', '.join(repo1_data.get('topics', []))}
-Homepage: {repo1_data.get('homepage', '')}
-"""
-        info2 = f"""
-Repository: {repo2_data.get('full_name')}
-Description: {repo2_data.get('description')}
-Primary Language: {repo2_data.get('language')}
-Stars: {repo2_data.get('stargazers_count')}
-Forks: {repo2_data.get('forks_count')}
-Open Issues: {repo2_data.get('open_issues_count')}
-Default Branch: {repo2_data.get('default_branch')}
-License: {repo2_data.get('license', {}).get('name', 'None') if repo2_data.get('license') else 'None'}
-Last Updated: {repo2_data.get('updated_at', '')[:10]}
-Topics: {', '.join(repo2_data.get('topics', []))}
-Homepage: {repo2_data.get('homepage', '')}
-"""
+        def build_info(r):
+            return (
+                f"Repository: {r.get('full_name')}\n"
+                f"Description: {r.get('description')}\n"
+                f"Primary Language: {r.get('language')}\n"
+                f"Stars: {r.get('stargazers_count')}\n"
+                f"Forks: {r.get('forks_count')}\n"
+                f"Open Issues: {r.get('open_issues_count')}\n"
+                f"Default Branch: {r.get('default_branch')}\n"
+                f"License: {r.get('license', {}).get('name', 'None') if r.get('license') else 'None'}\n"
+                f"Last Updated: {r.get('updated_at', '')[:10]}\n"
+                f"Topics: {', '.join(r.get('topics', []))}\n"
+                f"Homepage: {r.get('homepage', '')}\n"
+            )
 
-        result = compare_repositories(info1, info2)
+        result = compare_repositories(build_info(repo1), build_info(repo2))
         return {"result": result}
     except HTTPException:
         raise
@@ -221,7 +212,7 @@ Homepage: {repo2_data.get('homepage', '')}
 def get_files(repo_url: str):
     session = _sessions.get(repo_url)
     if not session:
-        raise HTTPException(status_code=404, detail="Repository not analyzed. Call /api/analyze first.")
+        raise HTTPException(status_code=404, detail="Repository not analyzed.")
     return {"files": session["files"]}
 
 
