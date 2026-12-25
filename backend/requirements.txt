@@ -1,8 +1,9 @@
 requests
 python-dotenv
 groq
-sentence-transformers
+fastembed
 faiss-cpu
 fastapi
 uvicorn[standard]
 python-multipart
+numpy
