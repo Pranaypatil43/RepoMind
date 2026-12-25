@@ -1,5 +1,8 @@
+
 import os
+import gc
 from urllib.parse import urlparse
+
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -10,12 +13,19 @@ load_dotenv()
 
 app = FastAPI(title="RepoMind API")
 
+# Memory limits for Render's free instance
+MAX_FILES = 40
+MAX_CHUNKS = 150
+MAX_FILE_CHARS = 50000
+
 # CORS
 ALLOWED_ORIGINS = [
     "http://localhost:5173",
     "http://localhost:3000",
 ]
+
 FRONTEND_URL = os.getenv("FRONTEND_URL", "")
+
 if FRONTEND_URL:
     ALLOWED_ORIGINS.append(FRONTEND_URL)
 
@@ -28,30 +38,37 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Server-side session store
+# Store only one analyzed repository to reduce RAM usage
 _sessions: dict = {}
 
 
 def parse_github_url(url: str):
     parsed = urlparse(url.strip())
+
     if parsed.hostname not in ("github.com", "www.github.com"):
         raise ValueError("Please enter a valid GitHub URL.")
+
     parts = parsed.path.strip("/").split("/")
+
     if len(parts) < 2 or not parts[0] or not parts[1]:
         raise ValueError("GitHub URL must contain owner and repository.")
+
     return parts[0], parts[1].removesuffix(".git")
 
 
 class AnalyzeRequest(BaseModel):
     repo_url: str
 
+
 class AskRequest(BaseModel):
     repo_url: str
     question: str
 
+
 class ExplainRequest(BaseModel):
     repo_url: str
     file_path: str
+
 
 class CompareRequest(BaseModel):
     repo_url1: str
@@ -65,9 +82,13 @@ def health():
 
 @app.post("/api/analyze")
 def analyze(req: AnalyzeRequest):
-    # All heavy imports are lazy — nothing loads until this endpoint is called
+
+    # Lazy imports
     from modules.github.github_client import get_repository
-    from modules.github.repo_fetcher import get_repository_files, get_file_content
+    from modules.github.repo_fetcher import (
+        get_repository_files,
+        get_file_content,
+    )
     from modules.github.file_filter import filter_files
     from modules.processing.code_chunker import chunk_code
     from modules.rag.embeddings import model, create_embeddings
@@ -82,38 +103,101 @@ def analyze(req: AnalyzeRequest):
         raise HTTPException(status_code=400, detail=str(e))
 
     try:
+        # Release memory used by a previously analyzed repository
+        _sessions.clear()
+        gc.collect()
+
+        # Get repository information
         repo_info = get_repository(owner, repo_name)
+
         default_branch = repo_info.get("default_branch", "main")
-        raw_files = get_repository_files(owner, repo_name, branch=default_branch)
+
+        raw_files = get_repository_files(
+            owner,
+            repo_name,
+            branch=default_branch,
+        )
+
         files = filter_files(raw_files)
 
+        # Limit the number of files processed
+        selected_files = files[:MAX_FILES]
+
         chunks = []
-        for file_path in files:
+
+        # Process files one at a time
+        for file_path in selected_files:
+
+            if len(chunks) >= MAX_CHUNKS:
+                break
+
             try:
-                content = get_file_content(owner, repo_name, file_path)
+                content = get_file_content(
+                    owner,
+                    repo_name,
+                    file_path,
+                )
+
+                # Avoid processing extremely large files
+                content = content[:MAX_FILE_CHARS]
+
                 file_chunks = chunk_code(file_path, content)
-                chunks.extend(file_chunks)
-            except Exception:
+
+                # Add only the remaining allowed chunks
+                remaining = MAX_CHUNKS - len(chunks)
+
+                chunks.extend(file_chunks[:remaining])
+
+                del content
+                del file_chunks
+
+            except Exception as e:
+                print(f"Skipping file {file_path}: {e}")
                 continue
 
         if not chunks:
-            raise HTTPException(status_code=422, detail="No readable source files found.")
+            raise HTTPException(
+                status_code=422,
+                detail="No readable source files found.",
+            )
 
+        print(f"Files selected: {len(selected_files)}")
+        print(f"Chunks generated: {len(chunks)}")
+
+        # Generate embeddings
         texts = [item["content"] for item in chunks]
+
         embeddings = create_embeddings(texts)
+
+        del texts
+        gc.collect()
+
+        # Create FAISS vector index
         index = create_vector_store(embeddings)
 
+        del embeddings
+        gc.collect()
+
+        # Generate repository summary
         summary_content = "\n\n".join(
             f"File: {item['file_path']}\n{item['content']}"
             for item in chunks[:10]
         )
-        summary = summarize_repository(summary_content)
-        stats = calculate_stats(files)
-        technologies = detect_technologies(files)
 
+        summary = summarize_repository(summary_content)
+
+        del summary_content
+        gc.collect()
+
+        # Repository statistics and technologies
+        stats = calculate_stats(selected_files)
+
+        technologies = detect_technologies(selected_files)
+
+        # Save session
         _sessions[req.repo_url] = {
             "repo_info": repo_info,
-            "files": files,
+            "files": selected_files,
             "chunks": chunks,
             "index": index,
             "summary": summary,
@@ -125,62 +209,105 @@ def analyze(req: AnalyzeRequest):
             "summary": summary,
             "summary_sections": summary,
             "technologies": technologies,
-            "files": files,
+            "files": selected_files,
             "chunks_count": len(chunks),
         }
+
     except HTTPException:
         raise
+
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        gc.collect()
+        print(f"Repository analysis error: {e}")
+
+        raise HTTPException(
+            status_code=500,
+            detail=str(e),
+        )
 
 
 @app.post("/api/ask")
 def ask(req: AskRequest):
+
     from modules.rag.embeddings import model
     from modules.rag.rag_chain import answer_question
 
     session = _sessions.get(req.repo_url)
+
     if not session:
-        raise HTTPException(status_code=404, detail="Repository not analyzed. Call /api/analyze first.")
+        raise HTTPException(
+            status_code=404,
+            detail="Repository not analyzed. Call /api/analyze first.",
+        )
+
     try:
         answer, sources = answer_question(
-            req.question, model,
-            session["index"], session["chunks"],
+            req.question,
+            model,
+            session["index"],
+            session["chunks"],
         )
-        return {"answer": answer, "answer_sections": answer, "sources": sources}
+
+        return {
+            "answer": answer,
+            "answer_sections": answer,
+            "sources": sources,
+        }
+
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/api/explain")
 def explain(req: ExplainRequest):
+
     from modules.github.repo_fetcher import get_file_content
     from modules.ai.code_explainer import explain_code
 
     session = _sessions.get(req.repo_url)
+
     if not session:
-        raise HTTPException(status_code=404, detail="Repository not analyzed. Call /api/analyze first.")
+        raise HTTPException(
+            status_code=404,
+            detail="Repository not analyzed. Call /api/analyze first.",
+        )
+
     try:
         repo_info = session["repo_info"]
+
         owner = repo_info["owner"]["login"]
         repo_name = repo_info["name"]
-        code = get_file_content(owner, repo_name, req.file_path)
+
+        code = get_file_content(
+            owner,
+            repo_name,
+            req.file_path,
+        )
+
         explanation = explain_code(code)
-        return {"explanation": explanation, "explanation_sections": explanation}
+
+        return {
+            "explanation": explanation,
+            "explanation_sections": explanation,
+        }
+
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/api/compare")
 def compare(req: CompareRequest):
+
     from modules.github.github_client import get_repository
     from modules.ai.repo_comparator import compare_repositories
 
     try:
         owner1, name1 = parse_github_url(req.repo_url1)
         owner2, name2 = parse_github_url(req.repo_url2)
+
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
     try:
         repo1 = get_repository(owner1, name1)
         repo2 = get_repository(owner2, name2)
@@ -200,21 +327,38 @@ def compare(req: CompareRequest):
                 f"Homepage: {r.get('homepage', '')}\n"
             )
 
-        result = compare_repositories(build_info(repo1), build_info(repo2))
+        result = compare_repositories(
+            build_info(repo1),
+            build_info(repo2),
+        )
+
         return {"result": result}
+
     except HTTPException:
         raise
+
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/api/files")
 def get_files(repo_url: str):
+
     session = _sessions.get(repo_url)
+
     if not session:
-        raise HTTPException(status_code=404, detail="Repository not analyzed.")
+        raise HTTPException(
+            status_code=404,
+            detail="Repository not analyzed.",
+        )
+
     return {"files": session["files"]}
 
 
 if __name__ == "__main__":
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run(
+        "main:app",
+        host="0.0.0.0",
+        port=8000,
+        reload=True,
+    )

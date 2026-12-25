@@ -10,13 +10,17 @@ ALLOWED_EXTENSIONS = {
 
 IGNORED_DIRS = {
     "node_modules", ".git", "dist",
-    "build", "__pycache__", "venv"
+    "build", "__pycache__", "venv",
+    ".next", ".venv", "coverage"
 }
 
 IGNORED_FILES = {
     ".env", ".env.local", ".env.production",
     ".env.development"
 }
+
+# Maximum number of files to analyze
+MAX_FILES = 40
 
 
 def filter_files(files):
@@ -39,7 +43,12 @@ def filter_files(files):
         if any(part in IGNORED_DIRS for part in path.split("/")):
             continue
 
-        if extension in ALLOWED_EXTENSIONS:
-            filtered.append(path)
+        if extension not in ALLOWED_EXTENSIONS:
+            continue
+
+        filtered.append(path)
+
+        if len(filtered) >= MAX_FILES:
+            break
 
     return filtered
