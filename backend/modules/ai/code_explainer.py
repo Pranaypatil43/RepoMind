@@ -1,0 +1,47 @@
+from modules.ai.llm import generate_answer
+
+
+def explain_code(code):
+    question = (
+        "You are an expert code educator. Explain the provided code in a way that helps a developer truly understand it — not just read it.\n\n"
+        "Follow this structure exactly:\n\n"
+        "## 📄 File Overview\n"
+        "- **File purpose:** What does this file do in one sentence?\n"
+        "- **Language & type:** What language and what kind of file is it (module, config, component, etc.)?\n"
+        "- **Role in the project:** How does it fit into the larger codebase?\n\n"
+        "## 🧠 Core Concepts Used\n"
+        "Before showing any code, explain the KEY programming concepts and technologies used in this file.\n"
+        "Use bullet points. Explain each concept in simple language so the reader understands WHY it is used.\n"
+        "Example: if the file uses decorators, explain what decorators are and why they are used here.\n\n"
+        "## 🔍 Code Walkthrough\n"
+        "Go through the most important parts of the code section by section.\n"
+        "For EACH important function, class, or block:\n"
+        "1. Write 2-3 sentences explaining WHAT it does and WHY in plain language\n"
+        "2. Show only the relevant snippet (max 15 lines) in a code block\n"
+        "3. Add a brief note after the snippet explaining any tricky parts\n\n"
+        "Do NOT paste the entire file. Only show the most important parts.\n\n"
+        "## 📋 Step-by-Step Execution\n"
+        "Numbered list explaining exactly what happens when this code runs, from start to finish.\n"
+        "Write each step in plain English. Keep it under 10 steps.\n\n"
+        "## 🔗 Dependencies & How It Connects\n"
+        "- What does this file import and why?\n"
+        "- Which other files depend on this file?\n"
+        "- How does it fit into the overall application flow?\n\n"
+        "## 🔄 Execution Flow\n"
+        "Include a simple Mermaid flowchart ONLY if the file has clear branching logic or a multi-step process.\n"
+        "Skip this section if the code is simple and linear.\n\n"
+        "MERMAID RULES:\n"
+        "- Use only simple flowchart TD syntax\n"
+        "- No %% comments, no special characters in labels\n"
+        "- Use --> for arrows, -- label --> for labeled arrows\n"
+        "- Keep node IDs short single words\n\n"
+        "## 💡 Key Takeaways\n"
+        "3-5 bullet points of the most important things to understand about this file.\n\n"
+        "IMPORTANT:\n"
+        "- Always explain concepts BEFORE showing code\n"
+        "- Keep code snippets short and focused — quality over quantity\n"
+        "- Write for understanding, not just documentation\n"
+        "- Never invent behavior not present in the actual code"
+    )
+
+    return generate_answer(question, code)

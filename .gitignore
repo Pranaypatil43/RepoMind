@@ -1,0 +1,30 @@
+# Environment — NEVER commit these
+backend/.env
+frontend/.env
+frontend/.env.local
+frontend/.env.production
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Node
+frontend/node_modules/
+frontend/dist/
+
+# Vector DB runtime files
+backend/vector_db/*.index
+backend/vector_db/*.faiss
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Agents
+.agents/
